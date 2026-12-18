@@ -634,8 +634,13 @@ retro_get_memory_data(unsigned id_)
 {
   switch(id_)
     {
+    /*
+     * The NVRAM is the console's save memory: a frontend keeps it as
+     * it keeps a cartridge's, and gives it back after the game loads,
+     * over what the core read from its own file.
+     */
     case RETRO_MEMORY_SAVE_RAM:
-      return NULL;
+      return NVRAM;
     case RETRO_MEMORY_SYSTEM_RAM:
       return DRAM;
     case RETRO_MEMORY_VIDEO_RAM:
@@ -651,7 +656,7 @@ retro_get_memory_size(unsigned id_)
   switch(id_)
     {
     case RETRO_MEMORY_SAVE_RAM:
-      return 0;
+      return (NVRAM == NULL) ? 0 : NVRAM_SIZE;
     case RETRO_MEMORY_SYSTEM_RAM:
       return DRAM_SIZE;
     case RETRO_MEMORY_VIDEO_RAM:
