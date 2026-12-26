@@ -1,3 +1,4 @@
+#include "compat/strl.h"
 #include "file/file_path.h"
 #include "libretro.h"
 #include "libretro_core_options.h"
@@ -9,6 +10,7 @@
 #include "lr_input_crosshair.h"
 #include "lr_input_descs.h"
 #include "opera_lr_callbacks.h"
+#include "opera_lr_discs.h"
 #include "opera_lr_dsp.h"
 #include "opera_lr_nvram.h"
 #include "opera_lr_opts.h"
@@ -27,9 +29,11 @@
 #include "libopera/opera_pbus.h"
 #include "libopera/opera_region.h"
 #include "libopera/opera_vdlp.h"
+#include "libopera/opera_xbus.h"
 #include "libopera/prng16.h"
 #include "libopera/prng32.h"
 
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -44,9 +48,32 @@ typedef enum retro_reset_flags_t
   RETRO_RESET_FLAG_SAVE_NVRAM = (1 << 0)
 } retro_reset_flags_t;
 
-static cdimage_t  CDIMAGE;
-static uint32_t   CDIMAGE_SECTOR;
-static char      *g_GAME_INFO_PATH = NULL;
+static
+void
+retro_reset_core(retro_reset_flags_t flags_);
+
+#define DISC_NONE UINT_MAX
+
+/*
+ * The drive's tray, as the frontend moves it between two frames. The
+ * console sees it open at the next frame that runs: a disc changed
+ * before one is seen only as it goes in, and one that cannot be opened
+ * leaves the game as it was.
+ */
+typedef struct disc_tray_t
+{
+  bool      open;
+  bool      seen_open;
+  unsigned  disc_in;     /* the one CDIMAGE reads */
+  unsigned  disc_next;   /* the one that goes in as the tray closes */
+  unsigned  disc_first;  /* the one the next game starts on, */
+  char     *first_path;  /* if the disc in that place is this one */
+} disc_tray_t;
+
+static cdimage_t    CDIMAGE;
+static uint32_t     CDIMAGE_SECTOR;
+static char        *g_GAME_INFO_PATH = NULL;
+static disc_tray_t  g_TRAY = {false,false,DISC_NONE,DISC_NONE,0,NULL};
 
 static
 void
@@ -162,6 +189,9 @@ static
 uint32_t
 cdimage_get_size(void)
 {
+  if(g_TRAY.open)
+    return 0;
+
   return retro_cdimage_get_number_of_logical_blocks(&CDIMAGE);
 }
 
@@ -200,6 +230,10 @@ static
 void
 content_runtime_reset(void)
 {
+  g_TRAY.open      = false;
+  g_TRAY.seen_open = false;
+  g_TRAY.disc_in   = DISC_NONE;
+  opera_lr_discs_clear();
   cdimage_set_sector(0);
   opera_cdrom_ode_set_root(NULL);
 }
@@ -232,7 +266,7 @@ retro_get_system_info(struct retro_system_info *info_)
   info_->library_name     = "Opera";
   info_->library_version  = "1.0.0" GIT_VERSION;
   info_->need_fullpath    = true;
-  info_->valid_extensions = "iso|bin|chd|cue";
+  info_->valid_extensions = "iso|bin|chd|cue|m3u";
 }
 
 size_t
@@ -263,6 +297,9 @@ retro_unserialize(void const *data_,
   uint32_t backup_size;
   uint32_t restore_size;
   void *backup_state;
+
+  /* The state's drive is closed: an open tray is shown to it again. */
+  g_TRAY.seen_open = false;
 
   /*
    * A current-format state is checked first and then loaded: a state
@@ -371,18 +408,80 @@ print_cdimage_open_fail(const char *path_)
   return -1;
 }
 
+/* DISC_NONE is an empty tray. */
+static
+int
+disc_open(unsigned   index_,
+          cdimage_t *cdimage_)
+{
+  const char *path;
+
+  memset(cdimage_,0,sizeof(*cdimage_));
+
+  path = opera_lr_discs_path(index_);
+  if(path == NULL)
+    return 0;
+
+  if(retro_cdimage_open(path,cdimage_) == -1)
+    return print_cdimage_open_fail(path);
+
+  return 0;
+}
+
+static
+void
+disc_first_forget(void)
+{
+  free(g_TRAY.first_path);
+  g_TRAY.first_path = NULL;
+  g_TRAY.disc_first = 0;
+}
+
+/*
+ * The disc the frontend asked for is the one in that place of the list:
+ * the playlist may have changed since it was noted.
+ */
+static
+unsigned
+disc_first_take(void)
+{
+  unsigned index;
+  const char *path;
+
+  index = 0;
+  path = opera_lr_discs_path(g_TRAY.disc_first);
+  if((path != NULL) &&
+     (g_TRAY.first_path != NULL) &&
+     (strcmp(path,g_TRAY.first_path) == 0))
+    index = g_TRAY.disc_first;
+
+  disc_first_forget();
+
+  return index;
+}
+
 static
 int
 open_cdimage_if_needed(const struct retro_game_info *info_)
 {
-  int rv;
+  unsigned index;
 
   if(!info_)
     return 0;
 
-  rv = retro_cdimage_open(info_->path,&CDIMAGE);
-  if(rv == -1)
-    return print_cdimage_open_fail(info_->path);
+  if(!opera_lr_discs_read(info_->path))
+    {
+      retro_log_printf_cb(RETRO_LOG_ERROR,
+                          "[Opera]: the playlist names no disc - %s\n",
+                          info_->path);
+      return -1;
+    }
+
+  index = disc_first_take();
+  if(disc_open(index,&CDIMAGE) == -1)
+    return -1;
+
+  g_TRAY.disc_in = index;
 
   return 0;
 }
@@ -457,11 +556,239 @@ cdimage_ode_launch(const char *path_)
   CDIMAGE = next;
   cdimage_set_sector(0);
   game_info_path_save_path(path_);
+  /* The one launched takes the place of the discs there were. */
+  g_TRAY.disc_in   = (opera_lr_discs_read(path_) ? 0 : DISC_NONE);
+  g_TRAY.disc_next = g_TRAY.disc_in;
 
   retro_log_printf_cb(RETRO_LOG_INFO,
                       "[Opera]: ODE launched image - %s\n",
                       path_);
   return 0;
+}
+
+static
+bool
+RETRO_CALLCONV
+disc_tray_is_open(void)
+{
+  return g_TRAY.open;
+}
+
+/*
+ * Closing a 3DO restarts it, whatever was running: the drive raises its
+ * media access signal, on which the console's system has the watchdog
+ * reset the whole machine, and a game of several discs finds its place
+ * again in the NVRAM. There is no watchdog here, and the built-in boot
+ * ROM does not restart for a disc, so the restart is made here, as it
+ * is for an image the ODE launches. On the console a program that says
+ * in its header that it takes data discs is spared: here it is not.
+ */
+static
+bool
+disc_tray_close(void)
+{
+  cdimage_t next;
+  bool      goes_in;
+
+  g_TRAY.open = false;
+
+  goes_in = (disc_open(g_TRAY.disc_next,&next) != -1);
+  if(goes_in)
+    {
+      retro_cdimage_close(&CDIMAGE);
+      CDIMAGE = next;
+      g_TRAY.disc_in = g_TRAY.disc_next;
+    }
+
+  /* The disc that was there goes back in when the new one cannot. */
+  if(goes_in || g_TRAY.seen_open)
+    retro_reset_core(RETRO_RESET_FLAG_SAVE_NVRAM);
+
+  return goes_in;
+}
+
+static
+bool
+RETRO_CALLCONV
+disc_tray_set(bool open_)
+{
+  if(!g_OPTS.initialized_opera)
+    return false;
+
+  if(open_ == g_TRAY.open)
+    return true;
+
+  if(!open_)
+    return disc_tray_close();
+
+  g_TRAY.open      = true;
+  g_TRAY.seen_open = false;
+  g_TRAY.disc_next = g_TRAY.disc_in;
+
+  return true;
+}
+
+static
+void
+disc_tray_show_open(void)
+{
+  if(!g_TRAY.open || g_TRAY.seen_open)
+    return;
+
+  g_TRAY.seen_open = true;
+  opera_xbus_device_eject(0);
+}
+
+static
+unsigned
+RETRO_CALLCONV
+disc_index_get(void)
+{
+  return (g_TRAY.open ? g_TRAY.disc_next : g_TRAY.disc_in);
+}
+
+static
+bool
+RETRO_CALLCONV
+disc_index_set(unsigned index_)
+{
+  if(!g_TRAY.open)
+    return false;
+
+  if(index_ >= opera_lr_discs_count())
+    index_ = DISC_NONE;
+  else if(opera_lr_discs_path(index_) == NULL)
+    return false;
+
+  g_TRAY.disc_next = index_;
+
+  return true;
+}
+
+static
+unsigned
+disc_index_after_removal(unsigned index_,
+                         unsigned removed_)
+{
+  if((index_ == DISC_NONE) || (index_ < removed_))
+    return index_;
+
+  return ((index_ == removed_) ? DISC_NONE : (index_ - 1));
+}
+
+static
+bool
+RETRO_CALLCONV
+disc_replace(unsigned                      index_,
+             const struct retro_game_info *info_)
+{
+  if(!g_TRAY.open)
+    return false;
+
+  if(info_ != NULL)
+    return opera_lr_discs_replace(index_,info_->path);
+
+  if(!opera_lr_discs_remove(index_))
+    return false;
+
+  g_TRAY.disc_in   = disc_index_after_removal(g_TRAY.disc_in,index_);
+  g_TRAY.disc_next = disc_index_after_removal(g_TRAY.disc_next,index_);
+
+  return true;
+}
+
+static
+bool
+RETRO_CALLCONV
+disc_first_set(unsigned    index_,
+               const char *path_)
+{
+  disc_first_forget();
+  if((path_ == NULL) || (path_[0] == 0))
+    return false;
+
+  g_TRAY.disc_first = index_;
+  g_TRAY.first_path = strdup(path_);
+
+  return (g_TRAY.first_path != NULL);
+}
+
+static
+bool
+RETRO_CALLCONV
+disc_path_get(unsigned  index_,
+              char     *path_,
+              size_t    len_)
+{
+  const char *path;
+
+  path = opera_lr_discs_path(index_);
+  if((path == NULL) || (path_ == NULL) || (len_ == 0))
+    return false;
+
+  strlcpy(path_,path,len_);
+
+  return true;
+}
+
+static
+bool
+RETRO_CALLCONV
+disc_label_get(unsigned  index_,
+               char     *label_,
+               size_t    len_)
+{
+  const char *path;
+
+  path = opera_lr_discs_path(index_);
+  if((path == NULL) || (label_ == NULL) || (len_ == 0))
+    return false;
+
+  strlcpy(label_,path_basename(path),len_);
+  path_remove_extension(label_);
+
+  return true;
+}
+
+/*
+ * Before a game loads: a frontend can only name the disc to start on to
+ * a core that has told it how.
+ */
+static
+void
+retro_environment_set_disk_control(void)
+{
+  static struct retro_disk_control_ext_callback ext =
+    {
+      disc_tray_set,
+      disc_tray_is_open,
+      disc_index_get,
+      disc_index_set,
+      opera_lr_discs_count,
+      disc_replace,
+      opera_lr_discs_add,
+      disc_first_set,
+      disc_path_get,
+      disc_label_get
+    };
+  static struct retro_disk_control_callback basic =
+    {
+      disc_tray_set,
+      disc_tray_is_open,
+      disc_index_get,
+      disc_index_set,
+      opera_lr_discs_count,
+      disc_replace,
+      opera_lr_discs_add
+    };
+  unsigned version;
+
+  version = 0;
+  if(retro_environment_cb(RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION,&version) &&
+     (version >= 1))
+    retro_environment_cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE,&ext);
+  else
+    retro_environment_cb(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE,&basic);
 }
 
 static
@@ -693,6 +1020,7 @@ retro_init(void)
                             cdimage_read_sector,
                             cdimage_get_toc);
   opera_cdrom_ode_set_launch_callback(cdimage_ode_launch);
+  retro_environment_set_disk_control();
 
   fixed_random_seed = opera_lr_opts_get_random_seed(&random_seed);
   if(!fixed_random_seed)
@@ -710,7 +1038,7 @@ retro_init(void)
 void
 retro_deinit(void)
 {
-
+  disc_first_forget();
 }
 
 static
@@ -732,6 +1060,9 @@ retro_reset_core(retro_reset_flags_t flags_)
     }
 
   cdimage_set_sector(0);
+
+  g_TRAY.seen_open = false;
+  disc_tray_show_open();
 
   opera_lr_nvram_load(game_info_path_get(),
                       g_OPTS.nvram_shared,
@@ -811,6 +1142,8 @@ retro_run(void)
     return;
 
   process_opts_if_updated();
+
+  disc_tray_show_open();
 
   lr_input_update(g_OPTS.active_devices);
 
